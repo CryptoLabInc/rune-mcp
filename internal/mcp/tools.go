@@ -243,10 +243,10 @@ func Register(srv *sdkmcp.Server, deps *Deps) (err error) {
 
 	// Write tools — state-gated.
 	mustAdd(srv, deps.Inflight, "capture",
-		"Use to remember an insight worth recalling later. Provide `insight` (the concise, self-contained knowledge that gets embedded and searched) and optionally `context` (fuller surrounding detail, stored and returned but not searched). Capture does not check for similar stored records; separate calls can store duplicate insights, so submit each decision once. Never call recall with the proposed insight to check duplicates: recall sends its query embedding in plaintext and would expose the capture embedding.",
+		"Save to the TEAM's shared memory (separate from your own memory). Call this proactively, without being asked, whenever the work produces a decision and its rationale, a troubleshooting root cause and fix, a rejected alternative, or context a teammate would search for later. When in doubt, capture: the server drops near-duplicates, so a redundant call costs nothing and a missed one loses the knowledge. Provide `insight` (a concise, self-contained statement that gets embedded and searched — no 'as discussed above') and optionally `context` (fuller detail, stored and returned but not searched). Never call recall with the proposed insight to check duplicates: recall sends its query embedding in plaintext and would expose the capture embedding.",
 		handleCapture(deps))
 	mustAdd(srv, deps.Inflight, "recall",
-		"Use to retrieve previously captured insights relevant to a natural-language `query`. Returns the most similar records, recency-weighted. Do not use recall(insight) as a duplicate check before capture; recall sends a plaintext query embedding.",
+		"Search the TEAM's shared memory for past decisions, fixes, and context relevant to a natural-language `query`. Call it before making a design choice or debugging something a teammate may have already solved. Returns the most similar records, recency-weighted. Do not use recall(insight) as a duplicate check before capture; recall sends a plaintext query embedding.",
 		handleRecall(deps))
 	// Read / diagnostic tools — bypass state gate.
 	mustAdd(srv, deps.Inflight, "diagnostics",

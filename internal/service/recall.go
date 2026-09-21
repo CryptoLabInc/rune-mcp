@@ -37,11 +37,12 @@ const (
 	consoleSearchTimeout = 30 * time.Second
 )
 
-// Handle runs the recall flow: embed the query, search once, recency-weight the
+// Handle runs the recall flow: embed the query (with the model's query-side
+// instruction prefix, see policy.QueryText), search once, recency-weight the
 // hits, and truncate to topK.
 func (s *RecallService) Handle(ctx context.Context, args *domain.RecallArgs) (*domain.RecallResult, error) {
 	embedCtx, cancel := context.WithTimeout(ctx, embedderCallTimeout)
-	vec, err := s.Embedder.EmbedSingle(embedCtx, args.Query)
+	vec, err := s.Embedder.EmbedSingle(embedCtx, policy.QueryText(args.Query))
 	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("embed query: %w", err)
