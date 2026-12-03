@@ -163,6 +163,9 @@ func (s *CaptureService) encryptSealInsert(ctx context.Context, d *CaptureDepend
 	record := func(kind ledger.Kind, v []float32) {
 		s.Ledger.Add(partition, ledger.Entry{ID: id, Kind: kind, Insight: text, At: at, Vec: v})
 	}
+	// Pending until the Insert is confirmed, and still pending if it fails, so
+	// recall refuses a query that repeats this text.
+	record(ledger.KindPending, vec)
 	result.id, err = insertWithRecovery(ctx, s.State, d.Console, item)
 	if err == nil {
 		record(ledger.KindCapture, vec)
@@ -191,6 +194,7 @@ func (s *CaptureService) encryptSealInsert(ctx context.Context, d *CaptureDepend
 	if err != nil {
 		return insertResult{}, err
 	}
+	record(ledger.KindPending, vec)
 	result.id, err = insertWithRecovery(ctx, s.State, d.Console, item)
 	if err == nil {
 		record(ledger.KindCapture, vec)

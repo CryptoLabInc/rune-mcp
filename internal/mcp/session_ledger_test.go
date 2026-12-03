@@ -193,3 +193,26 @@ func TestRecallGroupsAtMCPBoundary(t *testing.T) {
 		t.Fatalf("second = %+v", second)
 	}
 }
+
+func TestRecallRefusedAtMCPBoundary(t *testing.T) {
+	cs, c := ledgerSession(t)
+	var captured struct {
+		OK bool `json:"ok"`
+	}
+	callJSON(t, cs, "capture", map[string]any{"insight": "we pin the console to sqlite"}, &captured)
+	var refused struct {
+		OK    bool `json:"ok"`
+		Error struct {
+			Code         string `json:"code"`
+			Retryable    bool   `json:"retryable"`
+			RecoveryHint string `json:"recovery_hint"`
+		} `json:"error"`
+	}
+	result := callJSON(t, cs, "recall", map[string]any{"query": "we pin the console to sqlite"}, &refused)
+	if !captured.OK || !result.IsError || refused.OK || refused.Error.Code != "RECALL_LOOKS_LIKE_DEDUP" || refused.Error.Retryable || refused.Error.RecoveryHint == "" {
+		t.Fatalf("recall = %+v", refused)
+	}
+	if n := c.searchCount(); n != 0 {
+		t.Fatalf("refused recall reached Console Search %d times", n)
+	}
+}

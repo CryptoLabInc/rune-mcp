@@ -26,6 +26,9 @@ const (
 	// handle is spent, so retrying the same string is futile: a fresh invite is
 	// required. Not retryable.
 	CodeRegistrationConsumed = "REGISTRATION_CONSUMED"
+	// CodeRecallLooksLikeDedup — recall refused locally because its query
+	// nearly repeats an insight captured or recalled in this session.
+	CodeRecallLooksLikeDedup = "RECALL_LOOKS_LIKE_DEDUP"
 )
 
 // RuneError — MCP error response body.
@@ -41,6 +44,9 @@ func (e *RuneError) Error() string { return e.Message }
 // ConsoleUpgradeRecoveryHint gives executable refresh paths after upgrading.
 const ConsoleUpgradeRecoveryHint = "Upgrade Console and rune-mcp, then run /rune:deactivate followed by /rune:activate to refresh the agent manifest. Alternatively reconnect with /mcp or start a new session. Check diagnostics for metadata_envelope_v2 before submitting capture again."
 
+// RecallDedupRecoveryHint explains a RECALL_LOOKS_LIKE_DEDUP refusal.
+const RecallDedupRecoveryHint = "Recall sends its query vector in plaintext, so it is never a duplicate check. Every capture is stored as a separate record: capture a decision once, and capture it again when it changes. To look something up, ask a question instead of repeating an insight."
+
 // Predefined errors.
 var (
 	ErrConsoleUpgradeRequired = &RuneError{Code: CodeConsoleUpgradeRequired, Message: "Console does not support the required metadata_envelope_v2 capture format", Retryable: false, RecoveryHint: ConsoleUpgradeRecoveryHint}
@@ -54,6 +60,7 @@ var (
 	ErrTopKLimit              = &RuneError{Code: CodeTopKLimit, Retryable: false}
 	ErrEmbedderUnreachable    = &RuneError{Code: CodeEmbedderUnreachable, Retryable: true}
 	ErrEmptyEmbedText         = &RuneError{Code: CodeEmptyEmbedText, Retryable: false}
+	ErrRecallLooksLikeDedup   = &RuneError{Code: CodeRecallLooksLikeDedup, Message: "Recall refused locally: the query nearly repeats an insight captured or recalled in this session", Retryable: false, RecoveryHint: RecallDedupRecoveryHint}
 )
 
 // MakeError wraps an error as an MCP response.

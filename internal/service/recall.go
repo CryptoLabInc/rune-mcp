@@ -43,11 +43,15 @@ const (
 	consoleSearchTimeout = 30 * time.Second
 )
 
-// Handle runs the recall flow: embed the query (with the model's query-side
-// instruction prefix, see policy.QueryText), search once, recency-weight the
-// hits, truncate to topK, then record and group the results locally.
+// Handle runs the recall flow: refuse a query that repeats a session insight,
+// embed the query (with the model's query-side instruction prefix, see
+// policy.QueryText), search once, recency-weight the hits, truncate to topK,
+// then record and group the results locally.
 func (s *RecallService) Handle(ctx context.Context, args *domain.RecallArgs) (*domain.RecallResult, error) {
 	partition := s.partition()
+	if err := s.checkTripwire(ctx, partition, args.Query); err != nil {
+		return nil, err
+	}
 	embedCtx, cancel := context.WithTimeout(ctx, embedderCallTimeout)
 	vec, err := s.Embedder.EmbedSingle(embedCtx, policy.QueryText(args.Query))
 	cancel()
@@ -79,6 +83,24 @@ func (s *RecallService) partition() string {
 		return ""
 	}
 	return s.Partition()
+}
+
+// checkTripwire refuses, before anything reaches the Console, a query whose
+// bare embedding nearly matches an insight captured (or being captured) or
+// recalled in this session.
+func (s *RecallService) checkTripwire(ctx context.Context, partition, query string) error {
+	if s.Ledger == nil || partition == "" {
+		return nil
+	}
+	fillMissingVectors(ctx, s.Embedder, s.Ledger, partition)
+	vecs, err := embedBare(ctx, s.Embedder, []string{query})
+	if err != nil {
+		return fmt.Errorf("embed query: %w", err)
+	}
+	if _, sim, ok := s.Ledger.Nearest(partition, vecs[0]); ok && sim >= policy.RecallTripwireCos {
+		return domain.ErrRecallLooksLikeDedup
+	}
+	return nil
 }
 
 // recordAndGroup records the results in the session ledger and groups those
