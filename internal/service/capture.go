@@ -199,7 +199,7 @@ func (s *CaptureService) buildInsertItem(ctx context.Context, d *CaptureDependen
 //
 // Flow: build the record → embed and route the insight locally → encrypt the
 // vector and seal the record JSON → insert the encrypted item → respond.
-// Capture does not measure novelty; separate calls may store duplicate records.
+// Every call stores a separate record; nothing is filtered.
 func (s *CaptureService) Handle(ctx context.Context, req *domain.CaptureRequest) (*domain.CaptureResponse, error) {
 	d, release := s.acquireGeneration()
 	defer release()

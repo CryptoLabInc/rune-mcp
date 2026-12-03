@@ -8,9 +8,8 @@ package policy
 // the prefix lifted R@1 from 0.60 to 0.71 (ko) and 0.60 to 0.73 (en) with no
 // change to stored vectors.
 //
-// The novelty gate in capture must NOT use this: it compares an insight
-// against stored insights (document-to-document), and its thresholds are
-// calibrated on bare embeddings.
+// Captured insights are embedded bare; anything compared against them must
+// be embedded bare too.
 const QueryInstruction = "Instruct: Given a question from a teammate, retrieve the team memory record that answers it\nQuery: "
 
 // QueryText returns the text to embed for a recall query.

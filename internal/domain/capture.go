@@ -18,7 +18,8 @@ type CaptureRequest struct {
 	Context string `json:"context,omitempty" jsonschema:"The fuller surrounding context for the insight. Stored and returned on recall, but NOT embedded or searched. Use it for supporting detail the insight alone omits."`
 }
 
-// CaptureResponse reports successful storage. Novelty is not measured.
+// CaptureResponse reports a stored record. Every capture is stored as a
+// separate record; nothing is filtered.
 type CaptureResponse struct {
 	OK       bool   `json:"ok"`
 	Captured bool   `json:"captured"`
