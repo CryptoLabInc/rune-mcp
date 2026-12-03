@@ -8,6 +8,9 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/CryptoLabInc/rune-mcp/internal/adapters/console"
+	"github.com/CryptoLabInc/rune-mcp/internal/service"
 )
 
 func TestHandleVersionFlag(t *testing.T) {
@@ -63,5 +66,21 @@ func TestIsNormalShutdown(t *testing.T) {
 				t.Errorf("isNormalShutdown(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+type endpointConsole struct{ console.Client }
+
+func (endpointConsole) Endpoint() string { return "console.test:443" }
+
+func TestBuildDepsGivesCaptureALedger(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	deps := buildDeps()
+	if deps.Capture.Ledger == nil {
+		t.Fatal("capture has no session ledger")
+	}
+	deps.Capture.SetDependencies(service.CaptureDependencies{Console: endpointConsole{}, AgentID: "agent-1"})
+	if got := deps.Capture.LedgerPartition(); got != "agent-1|console.test:443" {
+		t.Fatalf("LedgerPartition = %q", got)
 	}
 }

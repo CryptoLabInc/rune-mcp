@@ -25,6 +25,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/CryptoLabInc/rune-mcp/internal/adapters/config"
+	"github.com/CryptoLabInc/rune-mcp/internal/ledger"
 	"github.com/CryptoLabInc/rune-mcp/internal/lifecycle"
 	"github.com/CryptoLabInc/rune-mcp/internal/mcp"
 	"github.com/CryptoLabInc/rune-mcp/internal/obs"
@@ -173,7 +174,8 @@ func isNormalShutdown(err error) bool {
 // tools are state-gated to PIPELINE_NOT_READY.
 //
 // State is shared across services so a single Manager.SetState transition
-// updates the gate from every code path uniformly.
+// updates the gate from every code path uniformly. The session ledger lives as
+// long as the process; each published capture generation selects its partition.
 func buildDeps() *mcp.Deps {
 	mgr := lifecycle.NewManager()
 
@@ -189,8 +191,11 @@ func buildDeps() *mcp.Deps {
 	bootLogPath := filepath.Join(runeDir, "logs", "boot.log")
 	mgr.SetBootLog(lifecycle.NewBootLogger(bootLogPath, lifecycle.DefaultBootLogMaxBytes))
 
+	sessionLedger := ledger.New(ledger.DefaultMax)
+
 	cap := service.NewCaptureService()
 	cap.State = mgr
+	cap.Ledger = sessionLedger
 
 	rec := service.NewRecallService()
 	rec.State = mgr

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/CryptoLabInc/rune-mcp/internal/ledger"
 )
 
 const (
@@ -19,11 +21,13 @@ type CaptureRequest struct {
 }
 
 // CaptureResponse reports a stored record. Every capture is stored as a
-// separate record; nothing is filtered.
+// separate record; nothing is filtered. Related only points at similar
+// entries from this session.
 type CaptureResponse struct {
-	OK       bool   `json:"ok"`
-	Captured bool   `json:"captured"`
-	RecordID string `json:"record_id,omitempty"`
+	OK       bool             `json:"ok"`
+	Captured bool             `json:"captured"`
+	RecordID string           `json:"record_id,omitempty"`
+	Related  []ledger.Related `json:"related,omitempty" jsonschema:"Captures and recall results from this session that look similar to this capture. A local hint: nothing was merged or filtered."`
 }
 
 // ValidateCaptureContent mirrors the Console record limits in UTF-8 bytes,

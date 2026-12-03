@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -21,7 +22,9 @@ import (
 	"github.com/CryptoLabInc/rune-mcp/internal/adapters/embedder"
 	"github.com/CryptoLabInc/rune-mcp/internal/adapters/seal"
 	"github.com/CryptoLabInc/rune-mcp/internal/domain"
+	"github.com/CryptoLabInc/rune-mcp/internal/ledger"
 	"github.com/CryptoLabInc/rune-mcp/internal/lifecycle"
+	"github.com/CryptoLabInc/rune-mcp/internal/policy"
 )
 
 // CaptureDependencies is one boot generation. SetDependencies owns copies of
@@ -45,9 +48,37 @@ type CaptureService struct {
 	lastManifestRefresh atomic.Int64
 	State               *lifecycle.Manager
 	Now                 func() time.Time
+	// Ledger is shared with recall for the life of the process.
+	Ledger *ledger.Ledger
 }
 
 const manifestRefreshInterval = time.Minute
+
+// partitionFor keys the session ledger by agent and Console endpoint, so a
+// workspace change never mixes entries. "" disables the ledger.
+func (s *CaptureService) partitionFor(d *CaptureDependencies) string {
+	if s.Ledger == nil || d == nil || d.Console == nil || d.AgentID == "" {
+		return ""
+	}
+	return d.AgentID + "|" + d.Console.Endpoint()
+}
+
+// LedgerPartition returns the ledger partition of the published generation.
+func (s *CaptureService) LedgerPartition() string {
+	s.generationMu.Lock()
+	defer s.generationMu.Unlock()
+	if generation := s.dependencies.Load(); generation != nil {
+		return s.partitionFor(&generation.dependencies)
+	}
+	return ""
+}
+
+func (s *CaptureService) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
 
 func (s *CaptureService) requireCapability(d *CaptureDependencies) error {
 	if slices.Contains(d.Capabilities, "metadata_envelope_v2") {
@@ -109,21 +140,36 @@ func NewCaptureService() *CaptureService {
 func (s *CaptureService) EncryptSealInsert(ctx context.Context, text, metadataJSON string) (string, error) {
 	d, release := s.acquireGeneration()
 	defer release()
-	return s.encryptSealInsert(ctx, d, text, func(*CaptureDependencies) (string, error) { return metadataJSON, nil })
+	result, err := s.encryptSealInsert(ctx, d, text, s.now(), func(*CaptureDependencies) (string, error) { return metadataJSON, nil })
+	return result.id, err
 }
 
-func (s *CaptureService) encryptSealInsert(ctx context.Context, d *CaptureDependencies, text string, metadata func(*CaptureDependencies) (string, error)) (string, error) {
+type insertResult struct {
+	id      string
+	related []ledger.Related
+}
+
+func (s *CaptureService) encryptSealInsert(ctx context.Context, d *CaptureDependencies, text string, at time.Time, metadata func(*CaptureDependencies) (string, error)) (insertResult, error) {
 	if err := s.requireCapability(d); err != nil {
-		return "", err
+		return insertResult{}, err
 	}
 	id := uuid.NewString()
-	item, err := s.buildInsertItem(ctx, d, id, text, metadata)
+	item, vec, err := s.buildInsertItem(ctx, d, id, text, metadata)
 	if err != nil {
-		return "", err
+		return insertResult{}, err
 	}
-	insertedID, err := insertWithRecovery(ctx, s.State, d.Console, item)
-	if err == nil || !isWrongCentroidVersion(err) {
-		return insertedID, s.captureError(err)
+	partition := s.partitionFor(d)
+	result := insertResult{related: s.related(ctx, d, partition, id, vec)}
+	record := func(kind ledger.Kind, v []float32) {
+		s.Ledger.Add(partition, ledger.Entry{ID: id, Kind: kind, Insight: text, At: at, Vec: v})
+	}
+	result.id, err = insertWithRecovery(ctx, s.State, d.Console, item)
+	if err == nil {
+		record(ledger.KindCapture, vec)
+		return result, nil
+	}
+	if !isWrongCentroidVersion(err) {
+		return result, s.captureError(err)
 	}
 	// A C3 rejection permits rebuilding only for this original boot generation.
 	// A later boot may belong to a different workspace even at the same URL.
@@ -131,59 +177,76 @@ func (s *CaptureService) encryptSealInsert(ctx context.Context, d *CaptureDepend
 	current, release := s.acquireGeneration()
 	defer release()
 	if cerr := s.requireCapability(current); cerr != nil {
-		return "", cerr
+		return insertResult{}, cerr
 	}
 	if current != d {
-		return "", &domain.RuneError{Code: domain.CodePipelineNotReady, Message: "Capture stopped because the Console connection changed", RecoveryHint: "Check /rune:status and confirm the intended workspace before submitting this capture again."}
+		return insertResult{}, &domain.RuneError{Code: domain.CodePipelineNotReady, Message: "Capture stopped because the Console connection changed", RecoveryHint: "Check /rune:status and confirm the intended workspace before submitting this capture again."}
 	}
 
 	slog.Warn("capture: insert rejected for stale centroid version; resyncing and retrying once", "id", id)
 	if rerr := resyncCentroids(ctx, d); rerr != nil {
-		return "", fmt.Errorf("insert rejected (%w) and centroid resync failed: %w", err, rerr)
+		return insertResult{}, fmt.Errorf("insert rejected (%w) and centroid resync failed: %w", err, rerr)
 	}
-	item, err = s.buildInsertItem(ctx, d, id, text, metadata)
+	item, vec, err = s.buildInsertItem(ctx, d, id, text, metadata)
 	if err != nil {
-		return "", err
+		return insertResult{}, err
 	}
-	insertedID, err = insertWithRecovery(ctx, s.State, d.Console, item)
-	return insertedID, s.captureError(err)
+	result.id, err = insertWithRecovery(ctx, s.State, d.Console, item)
+	if err == nil {
+		record(ledger.KindCapture, vec)
+	}
+	return result, s.captureError(err)
+}
+
+// related lists similar session entries for a capture, before its Insert.
+func (s *CaptureService) related(ctx context.Context, d *CaptureDependencies, partition, id string, vec []float32) []ledger.Related {
+	if partition == "" {
+		return nil
+	}
+	fillMissingVectors(ctx, d.Embedder, s.Ledger, partition)
+	related := s.Ledger.Related(partition, vec, relatedMax, policy.TauAssoc, map[string]bool{id: true})
+	for i := range related {
+		related[i].Similarity = math.Round(related[i].Similarity*1000) / 1000
+	}
+	return related
 }
 
 // buildInsertItem runs the client-side crypto pipeline — embed+route (runed) →
 // encrypt (EncKey) → seal (agent_dek) — and assembles the console item under the
 // given idempotent id. On runed FAILED_PRECONDITION (no centroid set — C4,
 // e.g. the best-effort boot relay failed or runed restarted with a cold cache)
-// it pushes the set once and retries the route.
-func (s *CaptureService) buildInsertItem(ctx context.Context, d *CaptureDependencies, id, text string, metadata func(*CaptureDependencies) (string, error)) (console.InsertItem, error) {
+// it pushes the set once and retries the route. The plaintext routed vector is
+// returned separately and never travels on the item.
+func (s *CaptureService) buildInsertItem(ctx context.Context, d *CaptureDependencies, id, text string, metadata func(*CaptureDependencies) (string, error)) (console.InsertItem, []float32, error) {
 	if d.Encryptor == nil || d.Embedder == nil || d.Console == nil {
-		return console.InsertItem{}, fmt.Errorf("capture: dependencies not initialized")
+		return console.InsertItem{}, nil, fmt.Errorf("capture: dependencies not initialized")
 	}
 	metadataJSON, err := metadata(d)
 	if err != nil {
-		return console.InsertItem{}, err
+		return console.InsertItem{}, nil, err
 	}
 	routed, err := d.Embedder.EmbedRoute(ctx, text)
 	if isNoCentroids(err) {
 		slog.Warn("capture: runed has no centroid set; resyncing and retrying once")
 		if rerr := resyncCentroids(ctx, d); rerr != nil {
-			return console.InsertItem{}, fmt.Errorf("embed route: %w (centroid resync failed: %w)", err, rerr)
+			return console.InsertItem{}, nil, fmt.Errorf("embed route: %w (centroid resync failed: %w)", err, rerr)
 		}
 		routed, err = d.Embedder.EmbedRoute(ctx, text)
 	}
 	if err != nil {
-		return console.InsertItem{}, fmt.Errorf("embed route: %w", err)
+		return console.InsertItem{}, nil, fmt.Errorf("embed route: %w", err)
 	}
 	rmp, err := d.Encryptor.EncryptFlat(routed.Vector)
 	if err != nil {
-		return console.InsertItem{}, fmt.Errorf("encrypt flat: %w", err)
+		return console.InsertItem{}, nil, fmt.Errorf("encrypt flat: %w", err)
 	}
 	mm, err := d.Encryptor.EncryptClustered(routed.Vector)
 	if err != nil {
-		return console.InsertItem{}, fmt.Errorf("encrypt clustered: %w", err)
+		return console.InsertItem{}, nil, fmt.Errorf("encrypt clustered: %w", err)
 	}
 	sealed, err := seal.SealV2(d.AgentDEK, d.AgentID, id, []byte(metadataJSON))
 	if err != nil {
-		return console.InsertItem{}, fmt.Errorf("seal metadata: %w", err)
+		return console.InsertItem{}, nil, fmt.Errorf("seal metadata: %w", err)
 	}
 	return console.InsertItem{
 		ID:                 id,
@@ -192,7 +255,7 @@ func (s *CaptureService) buildInsertItem(ctx context.Context, d *CaptureDependen
 		ClusterID:          routed.ClusterID,
 		CentroidSetVersion: routed.CentroidSetVersion,
 		SealedMetadata:     sealed,
-	}, nil
+	}, routed.Vector, nil
 }
 
 // Handle captures one record. Called by internal/mcp/tools.go handleCapture.
@@ -206,11 +269,8 @@ func (s *CaptureService) Handle(ctx context.Context, req *domain.CaptureRequest)
 	if err := s.requireCapability(d); err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	if s.Now != nil {
-		now = s.Now()
-	}
-	recordID, err := s.encryptSealInsert(ctx, d, req.Insight, func(current *CaptureDependencies) (string, error) {
+	now := s.now()
+	result, err := s.encryptSealInsert(ctx, d, req.Insight, now.UTC(), func(current *CaptureDependencies) (string, error) {
 		if err := domain.ValidateCaptureContent(req.Insight, req.Context, current.Author); err != nil {
 			return "", err
 		}
@@ -223,5 +283,5 @@ func (s *CaptureService) Handle(ctx context.Context, req *domain.CaptureRequest)
 	if err != nil {
 		return nil, fmt.Errorf("console insert: %w", err)
 	}
-	return &domain.CaptureResponse{OK: true, Captured: true, RecordID: recordID}, nil
+	return &domain.CaptureResponse{OK: true, Captured: true, RecordID: result.id, Related: result.related}, nil
 }
