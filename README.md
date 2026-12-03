@@ -130,7 +130,8 @@ The server uses the official Go MCP SDK and communicates over stdio. Avoid writi
 | [`cmd/rune-mcp/`](cmd/rune-mcp/) | Process wiring, stdio server, signals, and graceful exit. |
 | [`internal/mcp/`](internal/mcp/) | Tool schemas, registration, and response shaping. |
 | [`internal/service/`](internal/service/) | Capture, recall, recovery, and lifecycle orchestration. |
-| [`internal/policy/`](internal/policy/) | UTF-8 content limits and recall reranking; the retained novelty helper is not used by capture. |
+| [`internal/ledger/`](internal/ledger/) | This session's captures and recall results, kept in memory for local similarity hints; never logged. |
+| [`internal/policy/`](internal/policy/) | UTF-8 content limits, recall reranking and similarity thresholds; the retained novelty helper is not used by capture. |
 | [`internal/adapters/`](internal/adapters/) | Console, `runed`, key storage, FHE, and metadata boundaries. |
 | [`internal/lifecycle/`](internal/lifecycle/) | Boot state, dependency reinjection, and shutdown coordination. |
 
