@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/CryptoLabInc/rune-mcp/internal/adapters/console"
 	"github.com/CryptoLabInc/rune-mcp/internal/adapters/embedder"
 	"github.com/CryptoLabInc/rune-mcp/internal/domain"
+	"github.com/CryptoLabInc/rune-mcp/internal/ledger"
 	"github.com/CryptoLabInc/rune-mcp/internal/lifecycle"
 	"github.com/CryptoLabInc/rune-mcp/internal/policy"
 )
@@ -21,6 +23,10 @@ type RecallService struct {
 	Embedder embedder.Client
 	State    *lifecycle.Manager
 	Now      func() time.Time
+	// Ledger is the session ledger shared with capture; Partition names the
+	// partition of the current capture generation.
+	Ledger    *ledger.Ledger
+	Partition func() string
 }
 
 // NewRecallService constructs with default clock.
@@ -39,8 +45,9 @@ const (
 
 // Handle runs the recall flow: embed the query (with the model's query-side
 // instruction prefix, see policy.QueryText), search once, recency-weight the
-// hits, and truncate to topK.
+// hits, truncate to topK, then record and group the results locally.
 func (s *RecallService) Handle(ctx context.Context, args *domain.RecallArgs) (*domain.RecallResult, error) {
+	partition := s.partition()
 	embedCtx, cancel := context.WithTimeout(ctx, embedderCallTimeout)
 	vec, err := s.Embedder.EmbedSingle(embedCtx, policy.QueryText(args.Query))
 	cancel()
@@ -62,8 +69,63 @@ func (s *RecallService) Handle(ctx context.Context, args *domain.RecallArgs) (*d
 	if len(hits) > topK {
 		hits = hits[:topK]
 	}
+	hits = s.recordAndGroup(ctx, partition, hits)
 
 	return buildResult(hits), nil
+}
+
+func (s *RecallService) partition() string {
+	if s.Partition == nil {
+		return ""
+	}
+	return s.Partition()
+}
+
+// recordAndGroup records the results in the session ledger and groups those
+// that look like the same matter. It never adds or drops a result, and logs
+// counts only.
+func (s *RecallService) recordAndGroup(ctx context.Context, partition string, hits []domain.SearchHit) []domain.SearchHit {
+	if len(hits) == 0 {
+		return hits
+	}
+	vecs := make([][]float32, len(hits))
+	var texts []string
+	var pending []int
+	for i, h := range hits {
+		if strings.TrimSpace(h.Insight) == "" {
+			continue
+		}
+		s.Ledger.Add(partition, ledger.Entry{ID: h.RecordID, Kind: ledger.KindRecall, Insight: h.Insight, At: h.Timestamp})
+		if e, ok := s.Ledger.Get(partition, h.RecordID); ok && len(e.Vec) > 0 {
+			vecs[i] = e.Vec
+			continue
+		}
+		texts = append(texts, h.Insight)
+		pending = append(pending, i)
+	}
+	if len(texts) > 0 {
+		if out, err := embedBare(ctx, s.Embedder, texts); err == nil {
+			for j, i := range pending {
+				vecs[i] = out[j]
+				s.Ledger.SetVector(partition, hits[i].RecordID, out[j])
+			}
+		}
+	}
+	unembedded := 0
+	for _, v := range vecs {
+		if len(v) == 0 {
+			unembedded++
+		}
+	}
+	hits, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	grouped := 0
+	for _, h := range hits {
+		if h.Group > 0 {
+			grouped++
+		}
+	}
+	slog.Info("recall: top-k duplicate occupancy", "results", len(hits), "groups", groups, "grouped", grouped, "duplicates", grouped-groups, "unembedded", unembedded)
+	return hits
 }
 
 // topKLimitErr returns a domain TOPK_LIMIT error if err wraps a console top_k
@@ -129,13 +191,15 @@ func resolveHits(hits []console.Hit) []domain.SearchHit {
 
 // toSearchHit maps a hit id + decrypted metadata + score into a domain.SearchHit.
 func toSearchHit(id string, metadata map[string]any, score float64) domain.SearchHit {
+	ts, _ := policy.RecordTime(metadata)
 	return domain.SearchHit{
-		RecordID: id,
-		Author:   strFromMap(metadata, "author", ""),
-		Insight:  strFromMap(metadata, "insight", ""),
-		Context:  strFromMap(metadata, "context", ""),
-		Score:    score,
-		Metadata: metadata,
+		RecordID:  id,
+		Author:    strFromMap(metadata, "author", ""),
+		Insight:   strFromMap(metadata, "insight", ""),
+		Context:   strFromMap(metadata, "context", ""),
+		Score:     score,
+		Metadata:  metadata,
+		Timestamp: ts,
 	}
 }
 
@@ -157,6 +221,11 @@ func buildResult(results []domain.SearchHit) *domain.RecallResult {
 			Context:       h.Context,
 			Score:         h.Score,
 			AdjustedScore: h.AdjustedScore,
+			Group:         h.Group,
+			GroupLabel:    h.GroupLabel,
+		}
+		if !h.Timestamp.IsZero() {
+			entries[i].Timestamp = h.Timestamp.UTC().Format(time.RFC3339)
 		}
 	}
 

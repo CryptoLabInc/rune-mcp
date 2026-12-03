@@ -73,14 +73,21 @@ type endpointConsole struct{ console.Client }
 
 func (endpointConsole) Endpoint() string { return "console.test:443" }
 
-func TestBuildDepsGivesCaptureALedger(t *testing.T) {
+func TestBuildDepsSharesOneLedger(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	deps := buildDeps()
-	if deps.Capture.Ledger == nil {
-		t.Fatal("capture has no session ledger")
+	if deps.Capture.Ledger == nil || deps.Capture.Ledger != deps.Recall.Ledger {
+		t.Fatal("capture and recall must share one session ledger")
+	}
+	if deps.Recall.Partition == nil {
+		t.Fatal("recall cannot see the capture generation's partition")
 	}
 	deps.Capture.SetDependencies(service.CaptureDependencies{Console: endpointConsole{}, AgentID: "agent-1"})
-	if got := deps.Capture.LedgerPartition(); got != "agent-1|console.test:443" {
-		t.Fatalf("LedgerPartition = %q", got)
+	if got := deps.Recall.Partition(); got != "agent-1|console.test:443" {
+		t.Fatalf("recall partition = %q", got)
+	}
+	deps.Capture.SetDependencies(service.CaptureDependencies{Console: endpointConsole{}, AgentID: "agent-2"})
+	if got := deps.Recall.Partition(); got != "agent-2|console.test:443" {
+		t.Fatalf("recall partition after a workspace change = %q", got)
 	}
 }

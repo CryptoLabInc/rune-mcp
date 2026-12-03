@@ -199,6 +199,8 @@ func buildDeps() *mcp.Deps {
 
 	rec := service.NewRecallService()
 	rec.State = mgr
+	rec.Ledger = sessionLedger
+	rec.Partition = cap.LedgerPartition
 
 	life := service.NewLifecycleService()
 	life.State = mgr

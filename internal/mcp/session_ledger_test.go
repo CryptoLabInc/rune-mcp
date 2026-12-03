@@ -91,6 +91,8 @@ func ledgerSession(t *testing.T) (*sdkmcp.ClientSession, *ledgerConsole) {
 	recall.State = state
 	recall.Console = c
 	recall.Embedder = ledgerEmbedder{}
+	recall.Ledger = l
+	recall.Partition = capture.LedgerPartition
 	return sessionWithDeps(t, &mcp.Deps{State: state, Capture: capture, Recall: recall, Lifecycle: service.NewLifecycleService()}), c
 }
 
@@ -160,5 +162,34 @@ func TestCaptureRelatedAtMCPBoundary(t *testing.T) {
 				t.Errorf("related items lack %q: %s", key, raw)
 			}
 		}
+	}
+}
+
+func TestRecallGroupsAtMCPBoundary(t *testing.T) {
+	cs, c := ledgerSession(t)
+	c.hits = []console.Hit{
+		{ID: "old", Score: 0.9, Metadata: `{"timestamp":"2026-11-01T00:00:00Z","insight":"we chose sqlite"}`},
+		{ID: "new", Score: 0.5, Metadata: `{"timestamp":"2026-11-07T00:00:00Z","insight":"we moved off sqlite"}`},
+	}
+	var out struct {
+		OK      bool `json:"ok"`
+		Found   int  `json:"found"`
+		Results []struct {
+			RecordID   string `json:"record_id"`
+			Timestamp  string `json:"timestamp"`
+			Group      int    `json:"group"`
+			GroupLabel string `json:"group_label"`
+		} `json:"results"`
+	}
+	result := callJSON(t, cs, "recall", map[string]any{"query": "which database", "topk": 2}, &out)
+	if result.IsError || !out.OK || out.Found != 2 {
+		t.Fatalf("recall = %+v", out)
+	}
+	first, second := out.Results[0], out.Results[1]
+	if first.RecordID != "new" || first.Group != 1 || first.GroupLabel != "possibly same matter, newer" || first.Timestamp != "2026-11-07T00:00:00Z" {
+		t.Fatalf("first = %+v", first)
+	}
+	if second.RecordID != "old" || second.Group != 1 || second.GroupLabel != "possibly same matter, older" {
+		t.Fatalf("second = %+v", second)
 	}
 }

@@ -1,5 +1,7 @@
 package domain
 
+import "time"
+
 // Query / recall types + internal search types.
 
 // RecallArgs — recall tool request body.
@@ -25,6 +27,9 @@ type RecallEntry struct {
 	Context       string  `json:"context,omitempty"`
 	Score         float64 `json:"score"`
 	AdjustedScore float64 `json:"adjusted_score"`
+	Timestamp     string  `json:"timestamp,omitempty" jsonschema:"Record time as claimed by its writer (RFC 3339)."`
+	Group         int     `json:"group,omitempty" jsonschema:"Results sharing a group number look like the same matter (local similarity hint); within a group the newest comes first."`
+	GroupLabel    string  `json:"group_label,omitempty" jsonschema:"possibly same matter, newer | possibly same matter, older"`
 }
 
 // SearchHit — one hit in the internal recall search pipeline.
@@ -36,4 +41,7 @@ type SearchHit struct {
 	Score         float64
 	AdjustedScore float64
 	Metadata      map[string]any
+	Timestamp     time.Time // sealed Record time; zero when absent
+	Group         int
+	GroupLabel    string
 }

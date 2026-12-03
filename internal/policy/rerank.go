@@ -29,12 +29,7 @@ func ApplyRecencyWeighting(hits []domain.SearchHit, now time.Time) []domain.Sear
 	for i := range hits {
 		r := &hits[i]
 		ageDays := 0.0
-		if tsStr, ok := r.Metadata["timestamp"].(string); ok {
-			if ts, err := time.Parse(time.RFC3339, tsStr); err == nil {
-				ageDays = math.Max(0, math.Floor(now.Sub(ts).Hours()/24))
-			}
-		} else if tsFloat, ok := r.Metadata["timestamp"].(float64); ok {
-			ts := time.Unix(int64(tsFloat), 0).UTC()
+		if ts, ok := RecordTime(r.Metadata); ok {
 			ageDays = math.Max(0, math.Floor(now.Sub(ts).Hours()/24))
 		}
 
@@ -49,4 +44,18 @@ func ApplyRecencyWeighting(hits []domain.SearchHit, now time.Time) []domain.Sear
 		return hits[i].AdjustedScore > hits[j].AdjustedScore
 	})
 	return hits
+}
+
+// RecordTime returns the time sealed in a Record (RFC 3339 text or Unix
+// seconds), as its writer claimed it.
+func RecordTime(metadata map[string]any) (time.Time, bool) {
+	switch v := metadata["timestamp"].(type) {
+	case string:
+		if ts, err := time.Parse(time.RFC3339, v); err == nil {
+			return ts, true
+		}
+	case float64:
+		return time.Unix(int64(v), 0).UTC(), true
+	}
+	return time.Time{}, false
 }
