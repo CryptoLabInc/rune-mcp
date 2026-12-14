@@ -320,3 +320,38 @@ func TestCaptureEmbedsRecallResultsMissingVectors(t *testing.T) {
 		t.Fatal("related used a vector that was never computed")
 	}
 }
+
+func TestRelatedExcludesOwnID(t *testing.T) {
+	e := &vectorEmbedder{}
+	c := &privacyConsole{resyncConsole: &resyncConsole{engineVersion: "v2"}}
+	s := newLedgerCapture(t, e, c)
+	s.Ledger.Add(testPartition, ledger.Entry{ID: "same", Kind: ledger.KindCapture, Insight: "x", At: time.Now(), Vec: []float32{1, 0, 0, 0}})
+	d := s.Dependencies()
+	if got := s.related(t.Context(), &d, testPartition, "same", []float32{1, 0, 0, 0}); len(got) != 0 {
+		t.Fatalf("related listed the capture itself: %+v", got)
+	}
+}
+
+func TestRelatedSimilarityIsThreeDecimals(t *testing.T) {
+	e := &vectorEmbedder{vectors: map[string][]float32{"first": {1, 0, 0, 0}, "second": {0.8567, 0.51576, 0, 0}}}
+	c := &privacyConsole{resyncConsole: &resyncConsole{engineVersion: "v2"}}
+	s := newLedgerCapture(t, e, c)
+	capture(t, s, "first")
+	second := capture(t, s, "second")
+	if len(second.Related) != 1 || second.Related[0].Similarity != 0.857 {
+		t.Fatalf("related = %+v, want similarity 0.857", second.Related)
+	}
+}
+
+func TestLedgerPartitionNeedsAgentAndConsole(t *testing.T) {
+	s := NewCaptureService()
+	s.Ledger = ledger.New(4)
+	s.SetDependencies(CaptureDependencies{Console: &resyncConsole{engineVersion: "v2"}, AgentID: ""})
+	if got := s.LedgerPartition(); got != "" {
+		t.Fatalf("empty agent id gave partition %q", got)
+	}
+	s.SetDependencies(CaptureDependencies{AgentID: "agent"})
+	if got := s.LedgerPartition(); got != "" {
+		t.Fatalf("nil Console gave partition %q", got)
+	}
+}

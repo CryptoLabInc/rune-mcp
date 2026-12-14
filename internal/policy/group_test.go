@@ -143,3 +143,79 @@ func TestGroupSameMatterNeverDropsOrAdds(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordTimeUnixSecondsIsUTC(t *testing.T) {
+	ts, ok := policy.RecordTime(map[string]any{"timestamp": float64(1700000000)})
+	if !ok || ts.Location() != time.UTC {
+		t.Fatalf("RecordTime = %v (zone %v), %v; want a UTC time", ts, ts.Location(), ok)
+	}
+}
+
+// Two results at cosine exactly TauAssoc (4/5) belong to one group.
+func TestGroupSameMatterAtExactlyTau(t *testing.T) {
+	hits := []domain.SearchHit{hitAt("a", 0), hitAt("b", 1)}
+	vecs := [][]float32{{4, 3}, {1, 0}}
+	if c := policy.Cosine(vecs[0], vecs[1]); c != policy.TauAssoc {
+		t.Fatalf("fixture cosine = %v, want exactly TauAssoc", c)
+	}
+	if _, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc); groups != 1 {
+		t.Fatalf("groups = %d, want 1: cosine >= tau must group", groups)
+	}
+}
+
+// a ~ b and c ~ b but a !~ c, with b last: both links end in one group.
+func TestGroupSameMatterMergesTwoLinksIntoOneGroup(t *testing.T) {
+	hits := []domain.SearchHit{hitAt("a", 0), hitAt("c", 1), hitAt("b", 2)}
+	vecs := [][]float32{{1, 0}, {0.44, 0.89800}, {0.85, 0.52678}}
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	if groups != 1 {
+		t.Fatalf("groups = %d, want 1", groups)
+	}
+	for _, h := range got {
+		if h.Group != 1 {
+			t.Fatalf("%s: group = %d, want 1 (%v)", h.RecordID, h.Group, order(got))
+		}
+	}
+}
+
+// First-position and last-position numbering disagree here: the group whose
+// first member comes first is group 1.
+func TestGroupSameMatterNumbersByFirstNotLastPosition(t *testing.T) {
+	hits := []domain.SearchHit{hitAt("p0", 0), hitAt("p1", 0), hitAt("p2", 0), hitAt("p3", 0)}
+	vecs := [][]float32{{1, 0}, {0, 1}, {0, 1}, {1, 0}}
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	if groups != 2 || got[0].Group != 1 || got[3].Group != 1 || got[1].Group != 2 || got[2].Group != 2 {
+		t.Fatalf("groups=%d numbers=%d %d %d %d, want 2 and 1 2 2 1", groups, got[0].Group, got[1].Group, got[2].Group, got[3].Group)
+	}
+}
+
+// A group larger than the sort's insertion threshold keeps rank order among
+// members with equal times (the sort must be stable).
+func TestGroupSameMatterKeepsRankOrderInLargeGroup(t *testing.T) {
+	const n = 60
+	hits := make([]domain.SearchHit, n)
+	vecs := make([][]float32, n)
+	for i := range hits {
+		hits[i] = hitAt(strconv.Itoa(i), i%3)
+		vecs[i] = []float32{1, 0}
+	}
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	var want []string
+	for h := 2; h >= 0; h-- {
+		for i := range n {
+			if i%3 == h {
+				want = append(want, strconv.Itoa(i))
+			}
+		}
+	}
+	if groups != 1 || !slices.Equal(order(got), want) {
+		t.Fatalf("groups=%d order=%v\nwant %v", groups, order(got), want)
+	}
+}
+
+func TestGroupSameMatterMissingVectorsStayUngroupedAtTauZero(t *testing.T) {
+	hits := []domain.SearchHit{hitAt("a", 0), hitAt("b", 1)}
+	if _, groups := policy.GroupSameMatter(hits, [][]float32{nil, nil}, 0); groups != 0 {
+		t.Fatalf("groups = %d, want 0", groups)
+	}
+}

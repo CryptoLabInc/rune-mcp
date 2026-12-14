@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -224,5 +225,129 @@ func TestRecallTelemetryLogsCountsOnly(t *testing.T) {
 	}
 	if _, ok := s.Ledger.Get(testPartition, "E"); ok {
 		t.Fatal("a result without an insight was recorded")
+	}
+}
+
+func TestWhitespaceInsightIsNotRecorded(t *testing.T) {
+	e := &vectorEmbedder{}
+	c := &recallConsole{hits: []console.Hit{{ID: "W", Score: 0.9, Metadata: recordJSON(t, "   ", at(1))}}}
+	s := newLedgerRecall(e, c)
+	if _, err := s.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Ledger.Get(testPartition, "W"); ok {
+		t.Fatal("a whitespace-only result was recorded")
+	}
+}
+
+func TestEmptyRecallLogsNoOccupancy(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	s := newLedgerRecall(&vectorEmbedder{}, &recallConsole{})
+	if _, err := s.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "top-k duplicate occupancy") {
+		t.Fatalf("telemetry for an empty result:\n%s", buf.String())
+	}
+}
+
+func TestRecallTimestampNormalisedToUTC(t *testing.T) {
+	c := &recallConsole{hits: []console.Hit{{ID: "tz", Score: 0.9, Metadata: recordJSON(t, "an insight", "2026-11-08T09:00:00+09:00")}}}
+	s := newLedgerRecall(&vectorEmbedder{}, c)
+	got, err := s.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Results[0].Timestamp != "2026-11-08T00:00:00Z" {
+		t.Fatalf("timestamp = %q, want 2026-11-08T00:00:00Z", got.Results[0].Timestamp)
+	}
+}
+
+// Only the top-k results are recorded, embedded and grouped.
+func TestRecallRecordsOnlyTheTopK(t *testing.T) {
+	c := &recallConsole{}
+	for i := range 6 {
+		c.hits = append(c.hits, console.Hit{ID: fmt.Sprintf("h%d", i), Score: 0.9 - float64(i)/10, Metadata: recordJSON(t, fmt.Sprintf("insight %d", i), at(i+1))})
+	}
+	s := newLedgerRecall(&vectorEmbedder{}, c)
+	got, err := s.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Results) != 3 {
+		t.Fatalf("results = %d, want 3", len(got.Results))
+	}
+	n := 0
+	for i := range 6 {
+		if _, ok := s.Ledger.Get(testPartition, fmt.Sprintf("h%d", i)); ok {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("%d results recorded in the ledger, want 3", n)
+	}
+}
+
+// With some results cached and some freshly embedded, each fresh vector lands on
+// its own result.
+func TestRecallMixedCachedAndFreshVectors(t *testing.T) {
+	e := &vectorEmbedder{vectors: map[string][]float32{
+		"old decision":      {1, 0, 0, 0},
+		"same matter again": {1, 0, 0, 0},
+		"unrelated topic":   {0, 1, 0, 0},
+	}}
+	c := &recallConsole{hits: []console.Hit{
+		{ID: "A", Score: 0.9, Metadata: recordJSON(t, "old decision", at(1))},
+		{ID: "B", Score: 0.8, Metadata: recordJSON(t, "same matter again", at(2))},
+		{ID: "C", Score: 0.7, Metadata: recordJSON(t, "unrelated topic", at(3))},
+	}}
+	s := newLedgerRecall(e, c)
+	s.Ledger.Add(testPartition, ledger.Entry{ID: "A", Kind: ledger.KindRecall, Insight: "old decision", At: time.Date(2026, 11, 8, 1, 0, 0, 0, time.UTC), Vec: []float32{1, 0, 0, 0}})
+	got, err := s.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]int{}
+	for _, r := range got.Results {
+		byID[r.RecordID] = r.Group
+	}
+	if byID["A"] == 0 || byID["A"] != byID["B"] || byID["C"] != 0 {
+		t.Fatalf("groups = %v, want A and B together and C alone", byID)
+	}
+}
+
+type switchOnSearchConsole struct {
+	*recallConsole
+	onSearch func()
+}
+
+func (c *switchOnSearchConsole) Search(ctx context.Context, vec []float32, topK int) ([]console.Hit, error) {
+	if c.onSearch != nil {
+		c.onSearch()
+	}
+	return c.recallConsole.Search(ctx, vec, topK)
+}
+
+// Results of a recall that started in one workspace never enter another
+// workspace's ledger.
+func TestRecallFinishingAfterWorkspaceChangeStaysOut(t *testing.T) {
+	e := &vectorEmbedder{}
+	s, r, c := sessionPair(t, e, &privacyConsole{resyncConsole: &resyncConsole{engineVersion: "v2"}})
+	c.hits = []console.Hit{{ID: "hit-1", Score: 0.9, Metadata: recordJSON(t, "an insight", at(1))}}
+	r.Console = &switchOnSearchConsole{recallConsole: c, onSearch: func() {
+		d := s.Dependencies()
+		d.AgentID = "agent-next"
+		s.SetDependencies(d)
+	}}
+	if _, err := r.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{testPartition, "agent-next|fake"} {
+		if _, ok := s.Ledger.Get(p, "hit-1"); ok {
+			t.Fatalf("a result from the old workspace was recorded in %s", p)
+		}
 	}
 }

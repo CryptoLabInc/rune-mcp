@@ -93,3 +93,32 @@ func TestSourceTextMakesNoServerDedupClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func toolDescription(t *testing.T, name string) string {
+	t.Helper()
+	for _, tool := range listTools(t) {
+		if tool.Name == name {
+			return strings.ToLower(tool.Description)
+		}
+	}
+	t.Fatalf("%s tool not registered", name)
+	return ""
+}
+
+func TestRecallDescriptionDisclosesRefusalAndGroups(t *testing.T) {
+	d := toolDescription(t, "recall")
+	for _, want := range []string{"refused locally", "share a `group`", "newest first"} {
+		if !strings.Contains(d, want) {
+			t.Errorf("recall description lacks %q", want)
+		}
+	}
+}
+
+func TestCaptureDescriptionMentionsRelatedAndProactive(t *testing.T) {
+	d := toolDescription(t, "capture")
+	for _, want := range []string{"`related`", "proactively"} {
+		if !strings.Contains(d, want) {
+			t.Errorf("capture description lacks %q", want)
+		}
+	}
+}

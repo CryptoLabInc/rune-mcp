@@ -22,9 +22,11 @@ func TestCosine(t *testing.T) {
 		{"empty", nil, nil, 0},
 		{"zero vector", []float32{0, 0}, []float32{1, 0}, 0},
 		{"nan", []float32{float32(math.NaN()), 0}, []float32{1, 0}, 0},
+		{"inf", []float32{float32(math.Inf(1)), 0}, []float32{float32(math.Inf(1)), 0}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := policy.Cosine(tc.a, tc.b); math.Abs(got-tc.want) > 1e-9 {
+			// !(diff <= eps) rather than diff > eps: a NaN result must fail.
+			if got := policy.Cosine(tc.a, tc.b); !(math.Abs(got-tc.want) <= 1e-9) {
 				t.Fatalf("Cosine = %v, want %v", got, tc.want)
 			}
 		})

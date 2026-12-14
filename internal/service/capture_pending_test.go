@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/CryptoLabInc/rune-mcp/internal/adapters/console"
 	"github.com/CryptoLabInc/rune-mcp/internal/adapters/embedder"
 	"github.com/CryptoLabInc/rune-mcp/internal/domain"
 	"github.com/CryptoLabInc/rune-mcp/internal/ledger"
@@ -246,5 +249,63 @@ func TestCaptureRetryRegistersRebuiltVectorBeforeEncrypting(t *testing.T) {
 	got, ok := s.Ledger.Get(testPartition, resp.RecordID)
 	if !ok || got.Kind != ledger.KindCapture || !slices.Equal(got.Vec, []float32{0, 1}) {
 		t.Fatalf("final entry = %+v, %v", got, ok)
+	}
+}
+
+// A capture that needed a centroid resync and was stored on the retry is a
+// confirmed capture, not a pending one.
+func TestRetriedCaptureIsConfirmed(t *testing.T) {
+	e := &resyncEmbedder{version: "v1"}
+	c := &resyncConsole{engineVersion: "v2"}
+	s := newCaptureWithLedger(t, e, c, ledger.New(8))
+	resp, err := s.Handle(t.Context(), &domain.CaptureRequest{Insight: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.insertCalls != 2 {
+		t.Fatalf("insert calls = %d, want 2 (rejected, then retried)", c.insertCalls)
+	}
+	if got, ok := s.Ledger.Get(testPartition, resp.RecordID); !ok || got.Kind != ledger.KindCapture {
+		t.Fatalf("ledger entry = %+v, %v; want a confirmed capture", got, ok)
+	}
+}
+
+// evictDuringResyncConsole floods the ledger while the centroid set is
+// refetched, then fails the retried insert.
+type evictDuringResyncConsole struct {
+	*resyncConsole
+	l       *ledger.Ledger
+	inserts int
+	lastID  string
+}
+
+func (c *evictDuringResyncConsole) Centroids(ctx context.Context) (*console.CentroidSet, error) {
+	for i := range 5 {
+		c.l.Add(testPartition, ledger.Entry{ID: fmt.Sprintf("noise-%d", i), Kind: ledger.KindRecall, Insight: "noise", At: time.Date(2026, 1, 1, 0, i, 0, 0, time.UTC)})
+	}
+	return c.resyncConsole.Centroids(ctx)
+}
+
+func (c *evictDuringResyncConsole) Insert(ctx context.Context, item console.InsertItem) (string, error) {
+	c.inserts++
+	c.lastID = item.ID
+	if c.inserts == 1 {
+		return c.resyncConsole.Insert(ctx, item)
+	}
+	return "", errors.New("console unavailable")
+}
+
+// The retry after a centroid resync registers the capture as pending again, so a
+// failed retry still guards the text even if the first pending entry was evicted.
+func TestFailedRetryStaysPendingEvenAfterEviction(t *testing.T) {
+	e := &resyncEmbedder{version: "v1"}
+	l := ledger.New(4)
+	c := &evictDuringResyncConsole{resyncConsole: &resyncConsole{engineVersion: "v2"}, l: l}
+	s := newCaptureWithLedger(t, e, c, l)
+	if _, err := s.Handle(t.Context(), &domain.CaptureRequest{Insight: "x"}); err == nil {
+		t.Fatal("capture unexpectedly succeeded")
+	}
+	if got, ok := l.Get(testPartition, c.lastID); !ok || got.Kind != ledger.KindPending {
+		t.Fatalf("ledger entry after the failed retry = %+v, %v; want a pending entry", got, ok)
 	}
 }

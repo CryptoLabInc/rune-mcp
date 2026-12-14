@@ -210,3 +210,41 @@ func TestRecallTripwireEmbedsResultsRecordedWithoutVector(t *testing.T) {
 	_, err := r.Handle(t.Context(), &domain.RecallArgs{Query: "stored insight text", TopK: 5})
 	wantDedupRefusal(t, err, c, e, "stored insight text")
 }
+
+// A query at cosine exactly 0.95 of a session insight is refused.
+func TestTripwireAtExactlyTheThreshold(t *testing.T) {
+	e := &vectorEmbedder{vectors: map[string][]float32{repeated: {1, 0, 0, 0, 0}, "boundary": {19, 6, 1, 1, 1}}}
+	s, r, c := sessionPair(t, e, &privacyConsole{resyncConsole: &resyncConsole{engineVersion: "v2"}})
+	capture(t, s, repeated)
+	_, err := r.Handle(t.Context(), &domain.RecallArgs{Query: "boundary", TopK: 5})
+	wantDedupRefusal(t, err, c, e, "boundary")
+}
+
+func TestTripwireSkippedForEmptyPartition(t *testing.T) {
+	e := &vectorEmbedder{}
+	r := NewRecallService()
+	r.Console, r.Embedder = &recallConsole{}, e
+	r.Now = func() time.Time { return recallNow }
+	r.Ledger = ledger.New(4)
+	r.Partition = func() string { return "" }
+	if _, err := r.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.batchCalls()); n != 0 {
+		t.Fatalf("EmbedBatch calls = %d, want 0 while the ledger is disabled", n)
+	}
+}
+
+func TestTripwireSkippedWithoutLedger(t *testing.T) {
+	e := &vectorEmbedder{}
+	r := NewRecallService()
+	r.Console, r.Embedder = &recallConsole{}, e
+	r.Now = func() time.Time { return recallNow }
+	r.Partition = func() string { return "p" }
+	if _, err := r.Handle(t.Context(), &domain.RecallArgs{Query: "q", TopK: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.batchCalls()); n != 0 {
+		t.Fatalf("EmbedBatch calls = %d, want 0 without a ledger", n)
+	}
+}

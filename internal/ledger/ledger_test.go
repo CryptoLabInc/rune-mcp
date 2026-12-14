@@ -109,11 +109,16 @@ func TestBoundedEvictsOldest(t *testing.T) {
 func TestNewDefaultsBound(t *testing.T) {
 	l := ledger.New(0)
 	l.Partition("p")
-	for i := range ledger.DefaultMax + 10 {
+	// The documented bound is pinned as a literal: comparing against
+	// ledger.DefaultMax itself would pass for any value of the constant.
+	if ledger.DefaultMax != 512 {
+		t.Fatalf("DefaultMax = %d, want 512", ledger.DefaultMax)
+	}
+	for i := range 600 {
 		l.Add("p", entry(strconv.Itoa(i), ledger.KindRecall, i))
 	}
-	if got := len(l.Missing("p")); got != ledger.DefaultMax {
-		t.Fatalf("kept %d entries, want %d", got, ledger.DefaultMax)
+	if got := len(l.Missing("p")); got != 512 {
+		t.Fatalf("kept %d entries, want 512", got)
 	}
 }
 
@@ -306,5 +311,152 @@ func TestLedgerDoesNotLog(t *testing.T) {
 		case "log", "log/slog", "fmt", "os":
 			t.Errorf("ledger imports %s; its content must never be logged", path)
 		}
+	}
+}
+
+func TestRecallHitConfirmsPendingCapture(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", ledger.Entry{ID: "a", Kind: ledger.KindPending, Insight: "x", At: t0, Vec: []float32{1, 0}})
+	l.Add("p", ledger.Entry{ID: "a", Kind: ledger.KindRecall, Insight: "x", At: t0})
+	if got, _ := l.Get("p", "a"); got.Kind != ledger.KindRecall {
+		t.Fatalf("kind = %s, want recall", got.Kind)
+	}
+	if rel := l.Related("p", []float32{1, 0}, 3, policy.TauAssoc, nil); len(rel) != 1 {
+		t.Fatalf("related = %v, want the confirmed entry", rel)
+	}
+}
+
+// Every call made under a partition other than the current one sees nothing and
+// changes nothing, while the current partition still holds entries.
+func TestStalePartitionSeesAndChangesNothing(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("A")
+	l.Partition("B")
+	l.Add("B", entry("x", ledger.KindCapture, 0, 1, 0))
+	l.Add("B", entry("m", ledger.KindRecall, 1))
+	t.Run("Get", func(t *testing.T) {
+		if _, ok := l.Get("A", "x"); ok {
+			t.Fatal("stale partition read an entry")
+		}
+	})
+	t.Run("Related", func(t *testing.T) {
+		if got := l.Related("A", []float32{1, 0}, 3, 0.5, nil); len(got) != 0 {
+			t.Fatalf("stale partition listed %v", got)
+		}
+	})
+	t.Run("Nearest", func(t *testing.T) {
+		if _, _, ok := l.Nearest("A", []float32{1, 0}); ok {
+			t.Fatal("stale partition found a nearest entry")
+		}
+	})
+	t.Run("Missing", func(t *testing.T) {
+		if got := l.Missing("A"); len(got) != 0 {
+			t.Fatalf("stale partition listed missing %v", got)
+		}
+	})
+	t.Run("SetVector", func(t *testing.T) {
+		l.SetVector("A", "m", []float32{1, 0})
+		if got, _ := l.Get("B", "m"); len(got.Vec) != 0 {
+			t.Fatal("stale partition wrote a vector")
+		}
+	})
+	t.Run("Add", func(t *testing.T) {
+		l.Add("A", entry("y", ledger.KindCapture, 2, 1, 0))
+		if _, ok := l.Get("B", "y"); ok {
+			t.Fatal("stale-partition Add landed in the current partition")
+		}
+	})
+}
+
+func TestSetVectorCopiesAndIgnoresEmpty(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", entry("a", ledger.KindCapture, 0, 1, 0))
+	v := []float32{0, 1}
+	l.SetVector("p", "a", v)
+	v[0] = 9
+	if got, _ := l.Get("p", "a"); got.Vec[0] != 0 || got.Vec[1] != 1 {
+		t.Fatalf("SetVector aliased the caller's slice: %v", got.Vec)
+	}
+	l.SetVector("p", "a", nil)
+	l.SetVector("p", "a", []float32{})
+	if got, _ := l.Get("p", "a"); len(got.Vec) != 2 {
+		t.Fatalf("an empty vector erased the stored one: %v", got.Vec)
+	}
+}
+
+// With tau <= 0 a missing vector's similarity (0) would pass the threshold, so
+// only the explicit skip keeps it out.
+func TestRelatedSkipsEntriesWithoutVectors(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", entry("nv", ledger.KindRecall, 0))
+	if got := l.Related("p", []float32{1, 0}, 3, 0, nil); len(got) != 0 {
+		t.Fatalf("Related listed an entry without a vector: %v", got)
+	}
+}
+
+func TestRelatedBreaksFullTiesByID(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", entry("b", ledger.KindCapture, 0, 1, 0))
+	l.Add("p", entry("a", ledger.KindCapture, 0, 1, 0))
+	got := l.Related("p", []float32{1, 0}, 3, policy.TauAssoc, nil)
+	if strings.Join(ids(got), ",") != "a,b" {
+		t.Fatalf("Related = %v, want a,b", ids(got))
+	}
+}
+
+func TestSimilarityIsFiniteAndDimensionSafe(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", ledger.Entry{ID: "nan", Kind: ledger.KindCapture, Vec: []float32{float32(math.NaN()), 0}})
+	if _, sim, ok := l.Nearest("p", []float32{1, 0}); !ok || sim != 0 {
+		t.Fatalf("NaN vector: sim=%v ok=%v, want 0 true", sim, ok)
+	}
+	l2 := ledger.New(8)
+	l2.Partition("p")
+	l2.Add("p", ledger.Entry{ID: "wide", Kind: ledger.KindCapture, Vec: []float32{1, 0, 0}})
+	if _, sim, ok := l2.Nearest("p", []float32{1, 0}); !ok || sim != 0 {
+		t.Fatalf("dimension mismatch: sim=%v ok=%v, want 0 true", sim, ok)
+	}
+}
+
+func TestNearestFindsNegativeSimilarity(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", entry("neg", ledger.KindCapture, 0, -1, 0))
+	if e, sim, ok := l.Nearest("p", []float32{1, 0}); !ok || e.ID != "neg" || sim != -1 {
+		t.Fatalf("Nearest = %+v %v %v", e, sim, ok)
+	}
+}
+
+func TestEmptyPartitionDropsAndDisables(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("A")
+	l.Add("A", entry("x", ledger.KindCapture, 0, 1, 0))
+	l.Partition("")
+	if _, ok := l.Get("A", "x"); ok {
+		t.Fatal("entries of the previous partition stay readable after the ledger was disabled")
+	}
+	if _, _, ok := l.Nearest("A", []float32{1, 0}); ok {
+		t.Fatal("Nearest still sees the previous partition after the ledger was disabled")
+	}
+}
+
+// An entry without an ID could never be looked up, replaced or confirmed.
+func TestAddIgnoresEntriesWithoutID(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", ledger.Entry{Kind: ledger.KindCapture, Insight: "anonymous", Vec: []float32{1, 0}})
+	if got := l.Missing("p"); len(got) != 0 {
+		t.Fatalf("Missing = %v, want none", got)
+	}
+	if got := l.Related("p", []float32{1, 0}, 3, policy.TauAssoc, nil); len(got) != 0 {
+		t.Fatalf("Related = %v, want none", got)
+	}
+	if _, _, ok := l.Nearest("p", []float32{1, 0}); ok {
+		t.Fatal("Nearest found an entry that has no ID")
 	}
 }

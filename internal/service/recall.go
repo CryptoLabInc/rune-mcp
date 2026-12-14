@@ -38,7 +38,9 @@ func NewRecallService() *RecallService {
 //   - embedder: runed <100ms warm; 10s tolerates ggml cold start.
 //   - console Search: the console runs the blind search + FHE decrypt against
 //     runespace, the heaviest hop; 30s upper bound.
-const (
+//
+// var, not const, so tests can shrink the embedder bound.
+var (
 	embedderCallTimeout  = 10 * time.Second
 	consoleSearchTimeout = 30 * time.Second
 )

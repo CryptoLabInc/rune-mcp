@@ -28,7 +28,10 @@ func TestRecallDedupRefusalContract(t *testing.T) {
 	if body["code"] != "RECALL_LOOKS_LIKE_DEDUP" || body["retryable"] != false || body["recovery_hint"] != RecallDedupRecoveryHint {
 		t.Fatalf("refusal = %#v", body)
 	}
-	for _, want := range []string{"plaintext", "separate record", "once", "again when it changes"} {
+	if strings.TrimSpace(ErrRecallLooksLikeDedup.Message) == "" || body["message"] != ErrRecallLooksLikeDedup.Message {
+		t.Fatalf("refusal message = %#v", body["message"])
+	}
+	for _, want := range []string{"plaintext", "separate record", "once", "again when it changes", "ask a question"} {
 		if !strings.Contains(RecallDedupRecoveryHint, want) {
 			t.Errorf("hint lacks %q", want)
 		}
