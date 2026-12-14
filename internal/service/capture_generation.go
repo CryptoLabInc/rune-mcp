@@ -45,6 +45,9 @@ func (s *CaptureService) SetDependencies(d CaptureDependencies) {
 		entry.generations++
 	}
 	old := s.dependencies.Swap(next)
+	if s.Ledger != nil {
+		s.Ledger.Partition(s.partitionFor(&next.dependencies))
+	}
 	var callbacks []func()
 	if old != nil {
 		old.retired = true
