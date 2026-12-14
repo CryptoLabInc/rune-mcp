@@ -36,6 +36,9 @@ func TestRecordTime(t *testing.T) {
 
 var day = time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)
 
+// groupNow is a fixed "now" a few days after the fixtures' record times.
+var groupNow = day.Add(72 * time.Hour)
+
 func hitAt(id string, hour int) domain.SearchHit {
 	return domain.SearchHit{RecordID: id, Timestamp: day.Add(time.Duration(hour) * time.Hour)}
 }
@@ -51,7 +54,7 @@ func order(hits []domain.SearchHit) []string {
 func TestGroupSameMatterOrdersNewestFirstWithinItsPositions(t *testing.T) {
 	hits := []domain.SearchHit{hitAt("A", 1), hitAt("B", 5), hitAt("C", 9), hitAt("D", 3)}
 	vecs := [][]float32{{1, 0}, {0, 1}, {0.95, 0.31225}, {0, -1}}
-	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
 	if groups != 1 {
 		t.Fatalf("groups = %d, want 1", groups)
 	}
@@ -80,7 +83,7 @@ func TestGroupSameMatterOrdersNewestFirstWithinItsPositions(t *testing.T) {
 func TestGroupSameMatterNumbersGroupsByFirstPosition(t *testing.T) {
 	hits := []domain.SearchHit{hitAt("x1", 0), hitAt("y1", 0), hitAt("x2", 1), hitAt("y2", 1)}
 	vecs := [][]float32{{1, 0}, {0, 1}, {1, 0}, {0, 1}}
-	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
 	if groups != 2 {
 		t.Fatalf("groups = %d, want 2", groups)
 	}
@@ -95,24 +98,69 @@ func TestGroupSameMatterNumbersGroupsByFirstPosition(t *testing.T) {
 func TestGroupSameMatterLinksTransitively(t *testing.T) {
 	hits := []domain.SearchHit{hitAt("a", 0), hitAt("b", 1), hitAt("c", 2)}
 	vecs := [][]float32{{1, 0}, {0.85, 0.52678}, {0.44, 0.89800}}
-	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
 	if groups != 1 || got[0].RecordID != "c" || got[2].RecordID != "a" {
 		t.Fatalf("groups=%d order=%v", groups, order(got))
 	}
 }
 
-func TestGroupSameMatterKeepsRankOnEqualOrMissingTimes(t *testing.T) {
+// A group with a member that has no record time keeps rank order and carries
+// no newer/older label: nothing is known about the untimed member's age.
+func TestGroupSameMatterKeepsRankWhenATimeIsMissing(t *testing.T) {
 	hits := []domain.SearchHit{{RecordID: "first"}, {RecordID: "second"}, hitAt("timed", 0)}
 	vecs := [][]float32{{1, 0}, {1, 0}, {1, 0}}
-	got, _ := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
-	if want := []string{"timed", "first", "second"}; !slices.Equal(order(got), want) {
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
+	if want := []string{"first", "second", "timed"}; groups != 1 || !slices.Equal(order(got), want) {
+		t.Fatalf("groups=%d order=%v, want 1 and %v", groups, order(got), want)
+	}
+	for _, h := range got {
+		if h.Group != 1 || h.GroupLabel != "" {
+			t.Fatalf("%s: group=%d label=%q, want 1 and no label", h.RecordID, h.Group, h.GroupLabel)
+		}
+	}
+}
+
+// A record time in the future (beyond the clock skew) is not usable: the
+// group keeps rank order, so a writer-claimed future time is not taken as "newer".
+func TestGroupSameMatterIgnoresFutureTimes(t *testing.T) {
+	future := domain.SearchHit{RecordID: "future", Timestamp: groupNow.Add(365 * 24 * time.Hour)}
+	hits := []domain.SearchHit{hitAt("real", 5), future}
+	vecs := [][]float32{{1, 0}, {1, 0}}
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
+	if groups != 1 || !slices.Equal(order(got), []string{"real", "future"}) {
+		t.Fatalf("groups=%d order=%v", groups, order(got))
+	}
+	for _, h := range got {
+		if h.GroupLabel != "" {
+			t.Fatalf("%s labelled %q", h.RecordID, h.GroupLabel)
+		}
+	}
+	// Within the skew the time still counts.
+	near := domain.SearchHit{RecordID: "near", Timestamp: groupNow.Add(policy.GroupClockSkew / 2)}
+	got, _ = policy.GroupSameMatter([]domain.SearchHit{hitAt("real", 5), near}, vecs, policy.TauAssoc, groupNow)
+	if got[0].RecordID != "near" || got[0].GroupLabel != policy.GroupLabelNewer {
+		t.Fatalf("time within the skew: %+v", got)
+	}
+}
+
+// Equal newest times are reordered but not labelled: no member is newer.
+func TestGroupSameMatterLeavesTiesUnlabelled(t *testing.T) {
+	hits := []domain.SearchHit{hitAt("old", 1), hitAt("a", 3), hitAt("b", 3)}
+	vecs := [][]float32{{1, 0}, {1, 0}, {1, 0}}
+	got, _ := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
+	if want := []string{"a", "b", "old"}; !slices.Equal(order(got), want) {
 		t.Fatalf("order = %v, want %v", order(got), want)
+	}
+	for _, h := range got {
+		if h.Group != 1 || h.GroupLabel != "" {
+			t.Fatalf("%s: group=%d label=%q", h.RecordID, h.Group, h.GroupLabel)
+		}
 	}
 }
 
 func TestGroupSameMatterLeavesUnembeddedAlone(t *testing.T) {
 	hits := []domain.SearchHit{hitAt("a", 0), hitAt("b", 1), hitAt("c", 2)}
-	got, groups := policy.GroupSameMatter(hits, [][]float32{{1, 0}, nil}, policy.TauAssoc)
+	got, groups := policy.GroupSameMatter(hits, [][]float32{{1, 0}, nil}, policy.TauAssoc, groupNow)
 	if groups != 0 || !slices.Equal(order(got), []string{"a", "b", "c"}) {
 		t.Fatalf("groups=%d order=%v", groups, order(got))
 	}
@@ -133,7 +181,7 @@ func TestGroupSameMatterNeverDropsOrAdds(t *testing.T) {
 			hits[i] = hitAt(strconv.Itoa(i), r.IntN(48))
 			vecs[i] = []float32{float32(r.IntN(3)), float32(r.IntN(3))}
 		}
-		got, _ := policy.GroupSameMatter(slices.Clone(hits), vecs, policy.TauAssoc)
+		got, _ := policy.GroupSameMatter(slices.Clone(hits), vecs, policy.TauAssoc, groupNow)
 		want := order(hits)
 		have := order(got)
 		slices.Sort(want)
@@ -158,7 +206,7 @@ func TestGroupSameMatterAtExactlyTau(t *testing.T) {
 	if c := policy.Cosine(vecs[0], vecs[1]); c != policy.TauAssoc {
 		t.Fatalf("fixture cosine = %v, want exactly TauAssoc", c)
 	}
-	if _, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc); groups != 1 {
+	if _, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow); groups != 1 {
 		t.Fatalf("groups = %d, want 1: cosine >= tau must group", groups)
 	}
 }
@@ -167,7 +215,7 @@ func TestGroupSameMatterAtExactlyTau(t *testing.T) {
 func TestGroupSameMatterMergesTwoLinksIntoOneGroup(t *testing.T) {
 	hits := []domain.SearchHit{hitAt("a", 0), hitAt("c", 1), hitAt("b", 2)}
 	vecs := [][]float32{{1, 0}, {0.44, 0.89800}, {0.85, 0.52678}}
-	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
 	if groups != 1 {
 		t.Fatalf("groups = %d, want 1", groups)
 	}
@@ -183,7 +231,7 @@ func TestGroupSameMatterMergesTwoLinksIntoOneGroup(t *testing.T) {
 func TestGroupSameMatterNumbersByFirstNotLastPosition(t *testing.T) {
 	hits := []domain.SearchHit{hitAt("p0", 0), hitAt("p1", 0), hitAt("p2", 0), hitAt("p3", 0)}
 	vecs := [][]float32{{1, 0}, {0, 1}, {0, 1}, {1, 0}}
-	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
 	if groups != 2 || got[0].Group != 1 || got[3].Group != 1 || got[1].Group != 2 || got[2].Group != 2 {
 		t.Fatalf("groups=%d numbers=%d %d %d %d, want 2 and 1 2 2 1", groups, got[0].Group, got[1].Group, got[2].Group, got[3].Group)
 	}
@@ -199,7 +247,7 @@ func TestGroupSameMatterKeepsRankOrderInLargeGroup(t *testing.T) {
 		hits[i] = hitAt(strconv.Itoa(i), i%3)
 		vecs[i] = []float32{1, 0}
 	}
-	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	got, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, groupNow)
 	var want []string
 	for h := 2; h >= 0; h-- {
 		for i := range n {
@@ -215,7 +263,7 @@ func TestGroupSameMatterKeepsRankOrderInLargeGroup(t *testing.T) {
 
 func TestGroupSameMatterMissingVectorsStayUngroupedAtTauZero(t *testing.T) {
 	hits := []domain.SearchHit{hitAt("a", 0), hitAt("b", 1)}
-	if _, groups := policy.GroupSameMatter(hits, [][]float32{nil, nil}, 0); groups != 0 {
+	if _, groups := policy.GroupSameMatter(hits, [][]float32{nil, nil}, 0, groupNow); groups != 0 {
 		t.Fatalf("groups = %d, want 0", groups)
 	}
 }

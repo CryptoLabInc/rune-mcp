@@ -141,7 +141,7 @@ func (s *RecallService) recordAndGroup(ctx context.Context, partition string, hi
 			unembedded++
 		}
 	}
-	hits, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc)
+	hits, groups := policy.GroupSameMatter(hits, vecs, policy.TauAssoc, s.Now())
 	grouped := 0
 	for _, h := range hits {
 		if h.Group > 0 {
