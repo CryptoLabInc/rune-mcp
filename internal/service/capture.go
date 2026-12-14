@@ -154,18 +154,18 @@ func (s *CaptureService) encryptSealInsert(ctx context.Context, d *CaptureDepend
 		return insertResult{}, err
 	}
 	id := uuid.NewString()
-	item, vec, err := s.buildInsertItem(ctx, d, id, text, metadata)
-	if err != nil {
-		return insertResult{}, err
-	}
 	partition := s.partitionFor(d)
-	result := insertResult{related: s.related(ctx, d, partition, id, vec)}
 	record := func(kind ledger.Kind, v []float32) {
 		s.Ledger.Add(partition, ledger.Entry{ID: id, Kind: kind, Insight: text, At: at, Vec: v})
 	}
-	// Pending until the Insert is confirmed, and still pending if it fails, so
-	// recall refuses a query that repeats this text.
-	record(ledger.KindPending, vec)
+	// Pending as soon as the vector exists, until the Insert is confirmed, and
+	// still pending if it fails, so recall refuses a query that repeats this text.
+	pending := func(v []float32) { record(ledger.KindPending, v) }
+	item, vec, err := s.buildInsertItem(ctx, d, id, text, metadata, pending)
+	if err != nil {
+		return insertResult{}, err
+	}
+	result := insertResult{related: s.related(ctx, d, partition, id, vec)}
 	result.id, err = insertWithRecovery(ctx, s.State, d.Console, item)
 	if err == nil {
 		record(ledger.KindCapture, vec)
@@ -190,11 +190,10 @@ func (s *CaptureService) encryptSealInsert(ctx context.Context, d *CaptureDepend
 	if rerr := resyncCentroids(ctx, d); rerr != nil {
 		return insertResult{}, fmt.Errorf("insert rejected (%w) and centroid resync failed: %w", err, rerr)
 	}
-	item, vec, err = s.buildInsertItem(ctx, d, id, text, metadata)
+	item, vec, err = s.buildInsertItem(ctx, d, id, text, metadata, pending)
 	if err != nil {
 		return insertResult{}, err
 	}
-	record(ledger.KindPending, vec)
 	result.id, err = insertWithRecovery(ctx, s.State, d.Console, item)
 	if err == nil {
 		record(ledger.KindCapture, vec)
@@ -220,8 +219,9 @@ func (s *CaptureService) related(ctx context.Context, d *CaptureDependencies, pa
 // given idempotent id. On runed FAILED_PRECONDITION (no centroid set — C4,
 // e.g. the best-effort boot relay failed or runed restarted with a cold cache)
 // it pushes the set once and retries the route. The plaintext routed vector is
-// returned separately and never travels on the item.
-func (s *CaptureService) buildInsertItem(ctx context.Context, d *CaptureDependencies, id, text string, metadata func(*CaptureDependencies) (string, error)) (console.InsertItem, []float32, error) {
+// returned separately and never travels on the item. onVector is called with it
+// as soon as it is routed, before encryption.
+func (s *CaptureService) buildInsertItem(ctx context.Context, d *CaptureDependencies, id, text string, metadata func(*CaptureDependencies) (string, error), onVector func([]float32)) (console.InsertItem, []float32, error) {
 	if d.Encryptor == nil || d.Embedder == nil || d.Console == nil {
 		return console.InsertItem{}, nil, fmt.Errorf("capture: dependencies not initialized")
 	}
@@ -240,6 +240,7 @@ func (s *CaptureService) buildInsertItem(ctx context.Context, d *CaptureDependen
 	if err != nil {
 		return console.InsertItem{}, nil, fmt.Errorf("embed route: %w", err)
 	}
+	onVector(routed.Vector)
 	rmp, err := d.Encryptor.EncryptFlat(routed.Vector)
 	if err != nil {
 		return console.InsertItem{}, nil, fmt.Errorf("encrypt flat: %w", err)
