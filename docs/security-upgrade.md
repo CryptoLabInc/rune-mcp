@@ -14,6 +14,12 @@ and clean-install evidence must be coordinated before announcing availability.
   a substitute deduplication step: recall sends a plaintext query vector.
 - Recall query vectors remain plaintext to Console and RuneSpace. Routing cluster
   IDs, tags, agent IDs, ciphertext lengths, and access patterns are not hidden.
+- MCP's session ledger keeps this session's captured and recalled insights and
+  their vectors in plaintext process memory (at most 512 entries, never logged).
+  It is dropped when the agent or Console endpoint changes, not when a workspace
+  is replaced behind the same endpoint, and it survives `deactivate` until the
+  process exits. Its recall refusal covers only text already captured or
+  recalled in the session.
 - Console is a trusted component. It holds HE secret keys and derives payload
   keys; its operator and host root can access plaintext. MCP receives its agent's
   payload DEK as well as public HE material. This is not end-to-end privacy from

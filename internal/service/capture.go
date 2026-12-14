@@ -55,7 +55,9 @@ type CaptureService struct {
 const manifestRefreshInterval = time.Minute
 
 // partitionFor keys the session ledger by agent and Console endpoint, so a
-// workspace change never mixes entries. "" disables the ledger.
+// change of agent or endpoint drops every entry. A workspace replaced behind
+// the same endpoint keeps the key: the manifest carries no workspace
+// identifier yet. "" disables the ledger.
 func (s *CaptureService) partitionFor(d *CaptureDependencies) string {
 	if s.Ledger == nil || d == nil || d.Console == nil || d.AgentID == "" {
 		return ""

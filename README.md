@@ -23,7 +23,7 @@ Most users should install the **RUNE agent integration**, not launch this binary
 - **A small MCP surface.** Capture, recall, diagnostics, and lifecycle tools are exposed over stdio JSON-RPC.
 - **Deterministic memory records.** Captures use a compact timestamp/author/insight/context schema instead of asking the storage layer to interpret conversations.
 - **Local embedding and capture encryption.** `runed` produces the embedding on the user's machine; `rune-mcp` encrypts both RMP and MM item representations with public keys supplied by the Console.
-- **Capture and recall policy.** Capture encrypts and stores each record without a semantic novelty search. Separate capture calls can create duplicates; the capture result's `related` field lists similar captures and recall results from the same session, compared locally, and never filters. Transport retries reuse the original item/ID, while a new call creates a new ID; a timeout may leave the previous write outcome unknown. Do not use `recall(insight)` for deduplication, because that sends a plaintext query vector; recall refuses such a query locally (`RECALL_LOOKS_LIKE_DEDUP`) when it nearly repeats an insight captured or recalled in the same session. Recall results receive recency-aware reranking; results that look like the same matter are grouped locally, newest first, and none is dropped.
+- **Capture and recall policy.** Capture encrypts and stores each record without a semantic novelty search. Separate capture calls can create duplicates; the capture result's `related` field lists similar captures and recall results from the same session, compared locally, and never filters. Transport retries reuse the original item/ID, while a new call creates a new ID; a timeout may leave the previous write outcome unknown. Do not use `recall(insight)` for deduplication, because that sends a plaintext query vector; recall refuses such a query locally (`RECALL_LOOKS_LIKE_DEDUP`) when it nearly repeats an insight captured or recalled in the same session. The session keeps up to 512 entries and drops recall results before captures. Recall results receive recency-aware reranking; results that look like the same matter are grouped locally and none is dropped. A group is ordered newest first, and labelled newer/older, only when every member has a usable record time (record times are writer-claimed; a missing or future time leaves the group in rank order without labels).
 - **Recoverable session lifecycle.** Configure, activate, deactivate, boot retry, dependency reinjection, and graceful shutdown share one state model.
 
 ## MCP tools
@@ -103,6 +103,14 @@ Stored item vectors are encrypted; recall query vectors remain plaintext to
 Console and RuneSpace. Console operators and host root are trusted. MCP holds
 its agent's payload DEK in process memory; the HE secret keys remain in Console.
 The authenticated payload's `author` text is not a verified human identity.
+
+The session ledger also keeps this session's captured and recalled insights and
+their vectors in plaintext process memory: at most 512 entries, never logged,
+dropped when the agent or the Console endpoint changes, and kept across
+`deactivate` until the process exits. A workspace replaced behind the same
+Console endpoint does not drop them yet. The recall refusal protects only text
+already captured or recalled in this session; it cannot stop a recall made
+before the first capture.
 
 Read the [security boundary and coordinated upgrade guide](docs/security-upgrade.md)
 and [wire specification](docs/metadata-envelope-v2.md) for v2, generation-bound
