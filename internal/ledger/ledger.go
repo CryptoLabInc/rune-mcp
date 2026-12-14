@@ -76,6 +76,11 @@ func (l *Ledger) Partition(p string) {
 // Add inserts e as the newest entry, replacing an entry with the same ID. A
 // nil Vec or empty MemoryID keeps the stored value, and a recall result does
 // not turn a capture into a recall entry.
+//
+// Over the bound, the oldest recall result goes first: recall results can be
+// fetched again from the Console, captures and pending captures cannot, and
+// the recall tripwire depends on them. Only when no recall result is left
+// does the oldest capture or pending entry go.
 func (l *Ledger) Add(p string, e Entry) {
 	if l == nil || e.ID == "" {
 		return
@@ -100,8 +105,12 @@ func (l *Ledger) Add(p string, e Entry) {
 	}
 	e.Vec = slices.Clone(e.Vec)
 	l.entries = append(l.entries, e)
-	if over := len(l.entries) - l.max; over > 0 {
-		l.entries = slices.Delete(l.entries, 0, over)
+	for len(l.entries) > l.max {
+		i := slices.IndexFunc(l.entries, func(x Entry) bool { return x.Kind == KindRecall })
+		if i < 0 {
+			i = 0
+		}
+		l.entries = slices.Delete(l.entries, i, i+1)
 	}
 }
 

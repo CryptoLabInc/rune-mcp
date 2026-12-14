@@ -460,3 +460,49 @@ func TestAddIgnoresEntriesWithoutID(t *testing.T) {
 		t.Fatal("Nearest found an entry that has no ID")
 	}
 }
+
+// A flood of recall results never pushes a capture or pending capture out.
+func TestRecallResultsAreEvictedBeforeCaptures(t *testing.T) {
+	l := ledger.New(8)
+	l.Partition("p")
+	l.Add("p", entry("cap", ledger.KindCapture, 0, 1, 0))
+	l.Add("p", entry("pend", ledger.KindPending, 1, 0, 1))
+	for i := range 600 {
+		l.Add("p", entry("r"+strconv.Itoa(i), ledger.KindRecall, i+2))
+	}
+	for _, id := range []string{"cap", "pend"} {
+		if _, ok := l.Get("p", id); !ok {
+			t.Fatalf("%s was evicted by recall results", id)
+		}
+	}
+	if e, sim, ok := l.Nearest("p", []float32{1, 0}); !ok || e.ID != "cap" || sim != 1 {
+		t.Fatalf("Nearest = %+v %v %v, want the capture", e, sim, ok)
+	}
+	if got := len(l.Missing("p")); got != 6 {
+		t.Fatalf("%d recall results kept, want 6 (bound 8 minus 2 captures)", got)
+	}
+	if _, ok := l.Get("p", "r599"); !ok {
+		t.Fatal("the newest recall result was dropped")
+	}
+}
+
+// With no recall result left to drop, captures are evicted oldest first.
+func TestCapturesAloneStayFIFO(t *testing.T) {
+	l := ledger.New(2)
+	l.Partition("p")
+	l.Add("p", entry("r", ledger.KindRecall, 0))
+	l.Add("p", entry("c1", ledger.KindCapture, 1, 1, 0))
+	l.Add("p", entry("c2", ledger.KindCapture, 2, 1, 0))
+	if _, ok := l.Get("p", "r"); ok {
+		t.Fatal("recall result kept while captures needed the room")
+	}
+	l.Add("p", entry("c3", ledger.KindCapture, 3, 1, 0))
+	if _, ok := l.Get("p", "c1"); ok {
+		t.Fatal("oldest capture kept past the bound")
+	}
+	for _, id := range []string{"c2", "c3"} {
+		if _, ok := l.Get("p", id); !ok {
+			t.Fatalf("%s evicted", id)
+		}
+	}
+}
