@@ -3,6 +3,12 @@ name: Release rune-mcp
 # Workflow creates a prerelease when any `v*` tag is pushed; maintainer
 # later promotes prerelease to release via GitHub
 #
+# Flow: build -> draft release (binaries + checksums.txt) -> sign
+# checksums.txt in the `release-signing` environment and check the
+# signature against release-keys.pem -> publish the draft as a
+# prerelease. A tag that already has a release (published or a leftover
+# draft) is refused.
+#
 # TODO: runespace-sdk requires CGO, but native Github hosted runners for
 # Darwin/amd64 and Windows not working well now. We should later check them again
 
@@ -23,7 +29,13 @@ on:
         default: false
 
 permissions:
-  contents: write # softprops/action-gh-release
+  contents: read
+
+# One release run per tag at a time, so the "already published" checks
+# below cannot race another run for the same tag.
+concurrency:
+  group: release-rune-mcp-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -131,9 +143,13 @@ jobs:
           retention-days: 1
 
   release:
-    name: Publish prerelease
+    name: Draft release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft and upload assets
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Resolve version
         id: version
@@ -159,15 +175,186 @@ jobs:
           (cd dist && sha256sum rune-mcp-* > checksums.txt)
           cat dist/checksums.txt
 
-      - name: Publish prerelease
+      # A published release is never rebuilt or overwritten. A leftover
+      # draft from an earlier run is not reused either, so the draft that
+      # gets signed is always the one built here. "Re-run failed jobs"
+      # still works for the sign and publish jobs.
+      - name: Refuse an existing release
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          err="$(mktemp)"
+          if state="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$err")"; then
+            if [ "$state" != "true" ]; then
+              echo "::error::release $TAG is already published; refusing to overwrite it" >&2
+            else
+              echo "::error::a draft release $TAG is left from an earlier run; delete it and run again" >&2
+            fi
+            exit 1
+          elif grep -qi 'release not found' "$err"; then
+            echo "no release for $TAG yet"
+          else
+            cat "$err" >&2
+            exit 1
+          fi
+
+      - name: Create draft release
         if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.version }}
           name: rune-mcp ${{ steps.version.outputs.version }}
+          draft: true
           prerelease: true
           files: |
             dist/rune-mcp-*
             dist/checksums.txt
           fail_on_unmatched_files: true
           generate_release_notes: true
+
+  sign:
+    name: Sign checksums
+    needs: release
+    if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write # upload the .sig asset to the draft
+    steps:
+      - name: Checkout release-keys.pem
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.version }}
+          sparse-checkout: release-keys.pem
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Sign each listed file from the draft with the release key, check
+      # every signature against release-keys.pem, and only then upload
+      # the .sig files. The private key lives in a 0600 temp file that is
+      # shredded on exit.
+      - name: Sign and verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.version }}
+          SIGN_FILES: checksums.txt
+          KEYS_FILE: release-keys.pem
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          umask 077
+          work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/sign.XXXXXX")"
+          key="$work/signing-key.pem"
+          drop_key() {
+            if [ -f "$key" ]; then shred -u "$key" 2>/dev/null || rm -f "$key"; fi
+          }
+          trap 'drop_key; rm -rf "$work"' EXIT
+
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::RELEASE_SIGNING_KEY is not set for the release-signing environment" >&2
+            exit 1
+          fi
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          unset RELEASE_SIGNING_KEY
+
+          # Only a draft is ever signed.
+          state="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+          if [ "$state" != "true" ]; then
+            echo "::error::release $TAG is not a draft; refusing to sign it" >&2
+            exit 1
+          fi
+
+          if ! pubtext="$(openssl pkey -in "$key" -pubout | openssl pkey -pubin -noout -text)"; then
+            echo "::error::RELEASE_SIGNING_KEY is not a readable private key" >&2
+            exit 1
+          fi
+          case "$pubtext" in
+            *secp384r1*) ;;
+            *) echo "::error::RELEASE_SIGNING_KEY is not an ECDSA P-384 key" >&2; exit 1 ;;
+          esac
+
+          # Split release-keys.pem into one file per PUBLIC KEY block.
+          if [ ! -f "$KEYS_FILE" ]; then
+            echo "::error::$KEYS_FILE not found" >&2
+            exit 1
+          fi
+          mkdir -p "$work/keys"
+          awk -v dir="$work/keys" '
+            /^-----BEGIN PUBLIC KEY-----/ { n++; out = sprintf("%s/%02d.pem", dir, n); inblk = 1 }
+            inblk { print > out }
+            /^-----END PUBLIC KEY-----/ { if (inblk) close(out); inblk = 0 }
+          ' "$KEYS_FILE"
+          pubs=("$work/keys"/*.pem)
+          if [ "${#pubs[@]}" -eq 0 ]; then
+            echo "::error::no release signing key in $KEYS_FILE; refusing to sign" >&2
+            exit 1
+          fi
+
+          mkdir -p "$work/files"
+          sigs=()
+          for name in $SIGN_FILES; do
+            f="$work/files/$name"
+            gh release download "$TAG" --pattern "$name" --dir "$work/files" --clobber
+            if [ ! -s "$f" ]; then
+              echo "::error::$name is missing or empty in draft $TAG" >&2
+              exit 1
+            fi
+            openssl dgst -sha384 -sign "$key" -out "$f.sig" "$f"
+            ok=""
+            for pub in "${pubs[@]}"; do
+              if openssl dgst -sha384 -verify "$pub" -signature "$f.sig" "$f" >/dev/null 2>&1; then
+                ok="$(basename "$pub")"
+                break
+              fi
+            done
+            if [ -z "$ok" ]; then
+              echo "::error::signature for $name does not verify against any key in $KEYS_FILE" >&2
+              exit 1
+            fi
+            echo "$name signed; verified with key block $ok"
+            sigs+=("$f.sig")
+          done
+          drop_key
+
+          for sig in "${sigs[@]}"; do
+            gh release upload "$TAG" "$sig" --clobber
+          done
+
+  publish:
+    name: Publish prerelease
+    needs: [release, sign]
+    if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # flip the draft to a published prerelease
+    steps:
+      - name: Publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.version }}
+          REQUIRED_ASSETS: checksums.txt checksums.txt.sig
+        run: |
+          set -euo pipefail
+          state="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+          if [ "$state" != "true" ]; then
+            echo "::error::release $TAG is already published; refusing to publish again" >&2
+            exit 1
+          fi
+          assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          for a in $REQUIRED_ASSETS; do
+            if ! grep -qxF "$a" <<<"$assets"; then
+              echo "::error::draft $TAG has no $a; refusing to publish" >&2
+              exit 1
+            fi
+          done
+          gh release edit "$TAG" --draft=false --prerelease
